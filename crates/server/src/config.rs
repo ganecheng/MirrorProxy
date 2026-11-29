@@ -3339,6 +3339,34 @@ insecure_skip_verify = true
     }
 
     #[test]
+    fn expands_base_path_upstream_groups_for_adapter_built_urls() {
+        let mut config = Config::default();
+        config.upstreams.crates_index =
+            "https://rsproxy.cn/index/, https://index.crates.io".to_string();
+        let requested = crate::proxy::build_url(
+            &config.upstreams.crates_index,
+            "/as/yn/async-channel",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            requested.as_str(),
+            "https://rsproxy.cn/index/as/yn/async-channel"
+        );
+        let candidates = config.upstream_candidates_for(&requested);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "https://rsproxy.cn/index/as/yn/async-channel",
+                "https://index.crates.io/as/yn/async-channel"
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_enabled_zero_rate_limit() {
         let config = Config {
             rate_limit: RateLimitConfig {

@@ -1005,7 +1005,10 @@ pub fn repository_url(base: &str, path: &str, query: Option<&str>) -> Result<Url
 
 pub fn build_url(base: &str, path: &str, query: Option<&str>) -> Result<Url, ProxyError> {
     let mut url = Url::parse(select_upstream(base)?).map_err(|_| ProxyError::InvalidUrl)?;
-    url.set_path(path);
+    // An endpoint may carry a base path such as rsproxy.cn/index/; adapters
+    // pass request-relative paths that must append to it, not replace it.
+    let base_path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{}/{}", base_path, path.trim_start_matches('/')));
     url.set_query(query);
     Ok(url)
 }
@@ -1070,6 +1073,26 @@ mod tests {
     use axum::http::header;
     use axum::{routing::get, Router};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn build_url_appends_request_paths_to_upstream_base_paths() {
+        let root = build_url("https://index.crates.io", "/as/yn/async-channel", None).unwrap();
+        assert_eq!(root.as_str(), "https://index.crates.io/as/yn/async-channel");
+
+        let prefixed =
+            build_url("https://rsproxy.cn/index/", "/as/yn/async-channel", None).unwrap();
+        assert_eq!(
+            prefixed.as_str(),
+            "https://rsproxy.cn/index/as/yn/async-channel"
+        );
+
+        let root_of_prefixed = build_url("https://rsproxy.cn/index/", "/", None).unwrap();
+        assert_eq!(root_of_prefixed.as_str(), "https://rsproxy.cn/index/");
+
+        let queried =
+            build_url("https://rsproxy.cn/index/", "/se/rd/serde", Some("ts=1")).unwrap();
+        assert_eq!(queried.as_str(), "https://rsproxy.cn/index/se/rd/serde?ts=1");
+    }
 
     #[test]
     fn injects_configured_upstream_credentials_without_forwarding_client_credentials() {
