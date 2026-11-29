@@ -1500,6 +1500,9 @@ fn config_entries_include_public_and_quota_settings() {
         .any(|(key, value)| key == "cache.document_ttl_secs" && value == "86400"));
     assert!(entries
         .iter()
+        .any(|(key, value)| key == "cache.index_ttl_secs" && value == "86400"));
+    assert!(entries
+        .iter()
         .any(|(key, value)| key == "cache.default_ttl_secs" && value == "86400"));
     assert!(entries
         .iter()
@@ -1595,6 +1598,7 @@ fn plan_config_set_validates_values() {
     assert!(plan_config_set(&config, "cache.negative_ttl_secs", "0").is_ok());
     assert!(plan_config_set(&config, "cache.head_ttl_secs", "86400").is_ok());
     assert!(plan_config_set(&config, "cache.document_ttl_secs", "0").is_ok());
+    assert!(plan_config_set(&config, "cache.index_ttl_secs", "0").is_ok());
     assert!(plan_config_set(&config, "quota.on_exceeded", "drop").is_err());
     assert!(plan_config_set(&config, "timeout.request_secs", "0").is_err());
     assert!(plan_config_set(&config, "quota.monthly_gb", "0").is_ok());

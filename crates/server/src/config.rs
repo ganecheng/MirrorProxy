@@ -320,6 +320,11 @@ pub struct CacheConfig {
     /// cache operations clear these entries on demand. `0` disables it.
     #[serde(default = "default_cache_document_ttl_secs")]
     pub document_ttl_secs: u64,
+    /// Freshness for crates sparse-index documents. It replaces the upstream
+    /// max-age, which CDN edges keep short, so a mirror keeps serving metadata
+    /// between upstream bumps. `0` follows the upstream max-age.
+    #[serde(default = "default_cache_index_ttl_secs")]
+    pub index_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,6 +770,11 @@ impl Config {
         if let Ok(value) = std::env::var("MIRRORPROXY_CACHE_DOCUMENT_TTL_SECS") {
             if let Ok(document_ttl_secs) = value.parse() {
                 self.cache.document_ttl_secs = document_ttl_secs;
+            }
+        }
+        if let Ok(value) = std::env::var("MIRRORPROXY_CACHE_INDEX_TTL_SECS") {
+            if let Ok(index_ttl_secs) = value.parse() {
+                self.cache.index_ttl_secs = index_ttl_secs;
             }
         }
         if let Ok(value) = std::env::var("MIRRORPROXY_GEOIP_ENABLED") {
@@ -1801,6 +1811,7 @@ impl Default for CacheConfig {
             negative_ttl_secs: default_cache_negative_ttl_secs(),
             head_ttl_secs: default_cache_head_ttl_secs(),
             document_ttl_secs: default_cache_document_ttl_secs(),
+            index_ttl_secs: default_cache_index_ttl_secs(),
         }
     }
 }
@@ -2748,6 +2759,10 @@ fn default_cache_document_ttl_secs() -> u64 {
     24 * 60 * 60
 }
 
+fn default_cache_index_ttl_secs() -> u64 {
+    24 * 60 * 60
+}
+
 fn default_alert_quota_percent() -> u8 {
     80
 }
@@ -3411,6 +3426,7 @@ insecure_skip_verify = true
         assert_eq!(cache.negative_ttl_secs, day);
         assert_eq!(cache.head_ttl_secs, day);
         assert_eq!(cache.document_ttl_secs, day);
+        assert_eq!(cache.index_ttl_secs, day);
     }
 
     #[test]

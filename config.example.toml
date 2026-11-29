@@ -166,7 +166,7 @@ max_total_mb = 256
 # appear here. Lower it when the mirror must surface new versions sooner.
 default_ttl_secs = 86400
 # Never trust an upstream cache lifetime longer than this local ceiling. It also
-# caps negative_ttl_secs, head_ttl_secs, and document_ttl_secs.
+# caps negative_ttl_secs, head_ttl_secs, document_ttl_secs, and index_ttl_secs.
 max_ttl_secs = 86400
 # A cached answer is resolved across the whole upstream group first, so an
 # artifact served by a later endpoint is never re-probed through the earlier
@@ -183,6 +183,11 @@ head_ttl_secs = 86400
 # copy; clear it from the admin cache controls after an upstream publishes
 # something you need immediately. 0 disables it.
 document_ttl_secs = 86400
+# Sparse-index documents (crates.io and its mirrors) are cached for this long
+# regardless of the upstream max-age, whose CDN edges keep it around ten
+# minutes. A mirror can serve metadata a day stale; a newly published crate
+# version may take that long to appear. 0 follows the upstream max-age.
+index_ttl_secs = 86400
 
 # Offline ip2region XDB v3 databases. Missing or invalid files degrade regional
 # traffic to "Unknown" without stopping proxy or IP access-list enforcement.

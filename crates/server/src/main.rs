@@ -1411,6 +1411,11 @@ fn config_set_spec(key: &str) -> Option<ConfigSetSpec> {
             "cache.document_ttl_secs",
             ConfigValueKind::U64,
         ),
+        "cache.index_ttl_secs" => (
+            "cache.index_ttl_secs",
+            "cache.index_ttl_secs",
+            ConfigValueKind::U64,
+        ),
         "download.enabled" => (
             "download.enabled",
             "download.enabled",
@@ -1658,6 +1663,7 @@ fn config_value(config: &Config, key: &str) -> Option<String> {
         "cache.negative_ttl_secs" => Some(config.cache.negative_ttl_secs.to_string()),
         "cache.head_ttl_secs" => Some(config.cache.head_ttl_secs.to_string()),
         "cache.document_ttl_secs" => Some(config.cache.document_ttl_secs.to_string()),
+        "cache.index_ttl_secs" => Some(config.cache.index_ttl_secs.to_string()),
         "download.enabled" => Some(config.download.enabled.to_string()),
         "download.max_file_bytes" => Some(config.download.max_file_bytes.to_string()),
         "download.daily_user_bytes" => Some(config.download.daily_user_bytes.to_string()),
@@ -1776,6 +1782,7 @@ fn config_entries(config: &Config) -> Vec<(String, String)> {
         "cache.negative_ttl_secs",
         "cache.head_ttl_secs",
         "cache.document_ttl_secs",
+        "cache.index_ttl_secs",
         "download.enabled",
         "download.max_file_bytes",
         "download.daily_user_bytes",

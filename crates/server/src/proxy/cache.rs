@@ -263,8 +263,13 @@ pub(super) fn refresh_cache_metadata(
     url: &Url,
     metadata: &mut DiskCacheMetadata,
     response_headers: &HeaderMap,
+    ttl_override: Option<u64>,
 ) {
-    let Some((stored_at, expires_at)) = cache_lifetime(cache, response_headers) else {
+    let lifetime = match ttl_override {
+        Some(ttl_secs) => explicit_cache_lifetime(cache, ttl_secs),
+        None => cache_lifetime(cache, response_headers),
+    };
+    let Some((stored_at, expires_at)) = lifetime else {
         return;
     };
     metadata.stored_at = stored_at;

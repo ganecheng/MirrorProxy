@@ -109,11 +109,24 @@ pub async fn forward(
     url: Url,
     incoming_headers: &HeaderMap,
 ) -> Result<Response, ProxyError> {
+    forward_with_ttl(state, method, url, incoming_headers, None).await
+}
+
+/// Forwards with a cache freshness that replaces the upstream max-age, for
+/// artifacts a mirror wants to keep longer than its CDN advertises. `None`
+/// follows the upstream freshness.
+pub async fn forward_with_ttl(
+    state: &AppState,
+    method: Method,
+    url: Url,
+    incoming_headers: &HeaderMap,
+    ttl_override: Option<u64>,
+) -> Result<Response, ProxyError> {
     if !matches!(method, Method::GET | Method::HEAD) {
         return Err(ProxyError::MethodNotAllowed);
     }
 
-    forward_request(state, method, url, incoming_headers, None).await
+    forward_request(state, method, url, incoming_headers, None, ttl_override).await
 }
 
 pub async fn forward_with_body(
@@ -128,7 +141,7 @@ pub async fn forward_with_body(
     }
 
     let body = reqwest::Body::wrap_stream(body.into_data_stream());
-    forward_request(state, method, url, incoming_headers, Some(body)).await
+    forward_request(state, method, url, incoming_headers, Some(body), None).await
 }
 
 async fn forward_request(
@@ -137,6 +150,7 @@ async fn forward_request(
     url: Url,
     incoming_headers: &HeaderMap,
     mut body: Option<reqwest::Body>,
+    ttl_override: Option<u64>,
 ) -> Result<Response, ProxyError> {
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|_| ProxyError::MethodNotAllowed)?;
@@ -237,6 +251,7 @@ async fn forward_request(
                     incoming_headers,
                     cacheable,
                     not_found_everywhere,
+                    ttl_override,
                 )
                 .await;
             }
@@ -255,7 +270,13 @@ async fn forward_request(
                 let cache_candidate = candidate.clone();
                 let headers = upstream.headers().clone();
                 entry = cache_work(true, move || {
-                    refresh_cache_metadata(&cache, &cache_candidate, &mut entry.metadata, &headers);
+                    refresh_cache_metadata(
+                        &cache,
+                        &cache_candidate,
+                        &mut entry.metadata,
+                        &headers,
+                        ttl_override,
+                    );
                     entry
                 })
                 .await
@@ -283,6 +304,7 @@ async fn forward_request(
                 incoming_headers,
                 cacheable,
                 not_found_everywhere,
+                ttl_override,
             )
             .await;
         }
@@ -305,6 +327,7 @@ async fn forward_request(
             cached,
             upstream,
             not_found_everywhere,
+            ttl_override,
         )
         .await;
     }
@@ -483,6 +506,7 @@ async fn finish_upstream_response(
     cached: Option<DiskCacheEntry>,
     upstream: reqwest::Response,
     not_found_everywhere: bool,
+    ttl_override: Option<u64>,
 ) -> Result<Response, ProxyError> {
     let status = upstream.status();
     if status == StatusCode::NOT_MODIFIED {
@@ -491,7 +515,13 @@ async fn finish_upstream_response(
             let cache_candidate = candidate.clone();
             let headers = upstream.headers().clone();
             entry = cache_work(true, move || {
-                refresh_cache_metadata(&cache, &cache_candidate, &mut entry.metadata, &headers);
+                refresh_cache_metadata(
+                    &cache,
+                    &cache_candidate,
+                    &mut entry.metadata,
+                    &headers,
+                    ttl_override,
+                );
                 entry
             })
             .await
@@ -501,17 +531,44 @@ async fn finish_upstream_response(
     }
     let headers = upstream.headers().clone();
     let head_only = *method == Method::HEAD;
-    // A HEAD answer is stored without a body, so its declared length must not
-    // decide whether the answer is worth remembering.
-    let entry_size_fits = head_only
-        || headers
+    let max_entry = max_cache_entry_bytes(&config.cache);
+    // A declared length beyond the entry cap streams through untouched instead
+    // of being buffered whole. HEAD answers carry no body, so their declared
+    // length must not decide whether the answer is worth remembering.
+    let declared_oversize = !head_only
+        && headers
             .get("content-length")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|length| length <= max_cache_entry_bytes(&config.cache));
-    if cacheable && status == StatusCode::OK && entry_size_fits {
-        let entry_ttl = head_only.then_some(config.cache.head_ttl_secs);
-        let response_body = upstream.bytes().await?;
+            .is_some_and(|length| length > max_entry);
+    if cacheable && status == StatusCode::OK && !declared_oversize {
+        // Transparent decompression strips content-length from compressed
+        // upstream answers, so the buffered body size, not the header, decides
+        // whether the answer is worth remembering.
+        let mut chunk_stream = Box::pin(upstream.bytes_stream());
+        let mut buffered: Vec<u8> = Vec::new();
+        let mut oversize = false;
+        while let Some(chunk) = chunk_stream.next().await {
+            let chunk = chunk?;
+            if (buffered.len() as u64).saturating_add(chunk.len() as u64) > max_entry {
+                oversize = true;
+                break;
+            }
+            buffered.extend_from_slice(&chunk);
+        }
+        if oversize {
+            // Larger than the entry cap: stream the buffered prefix plus the
+            // remainder through without caching.
+            let prefix = futures_util::stream::iter(vec![Ok(Bytes::from(buffered))]);
+            let remainder = chunk_stream.map_err(std::io::Error::other);
+            return response_with_headers(
+                status,
+                &headers,
+                Body::from_stream(prefix.chain(remainder)),
+            );
+        }
+        let entry_ttl = ttl_override.or(head_only.then_some(config.cache.head_ttl_secs));
+        let response_body = Bytes::from(buffered);
         let cache = config.cache.clone();
         let candidate = candidate.clone();
         let incoming = incoming_headers.clone();
@@ -581,6 +638,7 @@ async fn forward_remaining_upstreams(
     incoming_headers: &HeaderMap,
     cacheable: bool,
     not_found_everywhere: bool,
+    ttl_override: Option<u64>,
 ) -> Result<Response, ProxyError> {
     let outcome = race_upstreams(state, config, method, remaining, incoming_headers).await;
     if let Some((winner, response)) = outcome.winner {
@@ -594,6 +652,7 @@ async fn forward_remaining_upstreams(
             None,
             response,
             false,
+            ttl_override,
         )
         .await;
     }
@@ -608,6 +667,7 @@ async fn forward_remaining_upstreams(
             None,
             response,
             not_found_everywhere && outcome.not_found_everywhere,
+            ttl_override,
         )
         .await;
     }
