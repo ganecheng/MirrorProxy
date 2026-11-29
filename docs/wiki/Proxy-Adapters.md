@@ -81,10 +81,10 @@ access policies, rate limits, quota and usage accounting also apply to HF;
 no database migration is needed.
 
 The server needs direct Hub/CDN access. Destination validation and DNS pinning
-remain enabled: with a global outbound proxy enabled, redirects to DNS-based
-destinations fail closed under the existing security policy. The explicit HF
-download-host allowlist may need updating when HF changes its CDN infrastructure;
-unknown hosts are rejected.
+remain enabled: with a global outbound proxy enabled, cross-host redirects
+must stay inside the configured upstream's own domain or its subdomains.
+The explicit HF download-host allowlist may need updating when HF changes
+its CDN infrastructure; unknown hosts are rejected.
 
 Verify a local build against public upstreams in an isolated SDK environment:
 
@@ -125,9 +125,10 @@ and disable the adapter in Advanced settings to stop serving it.
 - Upstream redirects are limited to 10 hops. New destinations must resolve only
   to public addresses, and the checked addresses are pinned for the request.
   A private IP configured as an upstream may redirect within its own origin.
-  Redirects through an outbound proxy are limited to the same configured IP origin
-  because the outbound proxy can resolve other targets itself. If an upstream
-  fails after upgrading, configure its final trusted URL directly; do not
-  disable destination checks. Cross-origin redirects drop credentials.
+  Redirects through an outbound proxy are limited to the configured upstream's
+  own domain or its subdomains, because the outbound proxy can resolve other
+  targets itself. If an upstream fails after upgrading, configure its final
+  trusted URL directly; do not disable destination checks. Cross-origin
+  redirects drop credentials.
 
 [简体中文](Proxy-Adapters-zh-CN)

@@ -36,8 +36,9 @@ local_only = true
 # responses are preserved.
 # Redirects to a different destination are followed only after public-address
 # validation and DNS pinning. Private IP redirects stay within an explicitly
-# configured IP origin; redirects through an outbound proxy are restricted to
-# that same IP origin because the proxy controls target DNS resolution.
+# configured IP origin. Because a remote proxy resolves targets itself, the
+# only cross-host redirects followed through an outbound proxy are ones that
+# stay inside the configured upstream's own domain or its subdomains.
 github = "https://github.com"
 github_raw = "https://raw.githubusercontent.com"
 packagist = "https://repo.packagist.org"

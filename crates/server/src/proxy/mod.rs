@@ -797,6 +797,16 @@ fn upstream_request(
     request
 }
 
+/// Whether `host` is the configured origin itself or a subdomain of it: the
+/// only cross-host redirect destinations a remote proxy may be pointed at,
+/// because the operator already trusts that domain and the redirect grants no
+/// reach beyond it.
+fn host_in_domain(host: &str, base: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let base = base.trim_end_matches('.').to_ascii_lowercase();
+    !host.is_empty() && (host == base || host.ends_with(&format!(".{base}")))
+}
+
 /// Follow data-plane redirects only after validating and pinning each new target.
 /// The initially configured upstream remains operator-controlled, including
 /// explicitly configured private addresses.
@@ -871,10 +881,19 @@ pub(crate) async fn send_upstream_request(
                 .await
                 .map_err(|_| ProxyError::UnsafeRedirect)?
         };
-        // A remote HTTP/SOCKS proxy may resolve the target itself, bypassing
-        // resolve_to_addrs and the address check above.
+        // A remote HTTP/SOCKS proxy resolves the target itself, so
+        // resolve_to_addrs cannot pin the connection. Stay fail-closed unless
+        // the redirect stays inside the configured upstream's own domain: the
+        // operator already trusts that origin and its subdomains, while the
+        // public-address validation above still rejects private targets.
         if config.outbound_proxy.enabled && !explicit_ip_origin {
-            return Err(ProxyError::UnsafeRedirect);
+            let within = match (original.host_str(), target.host_str()) {
+                (Some(base), Some(host)) => host_in_domain(host, base),
+                _ => false,
+            };
+            if !within {
+                return Err(ProxyError::UnsafeRedirect);
+            }
         }
         let host = target.host_str().ok_or(ProxyError::UnsafeRedirect)?;
         client = crate::build_streaming_upstream_client_builder(config)
@@ -1185,6 +1204,73 @@ mod tests {
             assert!(matches!(result, Err(ProxyError::UnsafeRedirect)), "{path}");
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_redirects_inside_the_upstreams_domain_are_followed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/start",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/end")]) }),
+            )
+            .route("/end", get(|| async { "redirected" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = crate::config::Config::default();
+        config.outbound_proxy.enabled = true;
+        config.outbound_proxy.url = "http://192.0.2.1:3128".to_string();
+        config.outbound_proxy.no_proxy = vec!["127.0.0.1".to_string()];
+        let client = crate::build_upstream_client(&config).unwrap();
+        let response = send_upstream_request(
+            &client,
+            &config,
+            client.get(format!("http://{address}/start")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text().await.unwrap(), "redirected");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_redirects_to_unrelated_hosts_are_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/start",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://1.1.1.1/secret")],
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = crate::config::Config::default();
+        config.outbound_proxy.enabled = true;
+        config.outbound_proxy.url = "http://192.0.2.1:3128".to_string();
+        config.outbound_proxy.no_proxy = vec!["127.0.0.1".to_string()];
+        let client = crate::build_upstream_client(&config).unwrap();
+        let result = send_upstream_request(
+            &client,
+            &config,
+            client.get(format!("http://{address}/start")),
+        )
+        .await;
+        assert!(matches!(result, Err(ProxyError::UnsafeRedirect)));
+        server.abort();
+    }
+
+    #[test]
+    fn host_in_domain_accepts_only_the_origin_and_its_subdomains() {
+        assert!(host_in_domain("rsproxy.cn", "rsproxy.cn"));
+        assert!(host_in_domain("lf3-static.rsproxy.cn", "rsproxy.cn"));
+        assert!(host_in_domain("LF3-Static.RSProxy.cn.", "rsproxy.cn"));
+        assert!(!host_in_domain("notrsproxy.cn", "rsproxy.cn"));
+        assert!(!host_in_domain("rsproxy.cn", "lf3-static.rsproxy.cn"));
+        assert!(!host_in_domain("githubusercontent.com", "github.com"));
+        assert!(!host_in_domain("", "rsproxy.cn"));
     }
 
     #[tokio::test]
