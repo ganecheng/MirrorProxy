@@ -1296,8 +1296,18 @@ impl Config {
 
     /// Expands the configured upstream group that produced `requested`, keeping
     /// its path and query while replacing the configured base URL in order.
+    ///
+    /// Only groups whose primary endpoint shares the requested origin match.
+    /// When several of them tie on base-path specificity (for example a mirror
+    /// fronting both the crates API and rustup with the same bare host), their
+    /// endpoint lists are merged in registration order with duplicates removed
+    /// instead of letting the group declared first monopolize failover, so a
+    /// mirror dedicated to the artifact still gets its turn when the shared
+    /// primary fails. A group with a longer base path still wins alone.
     pub fn upstream_candidates_for(&self, requested: &reqwest::Url) -> Vec<reqwest::Url> {
-        let mut best_match: Option<(usize, Vec<reqwest::Url>)> = None;
+        let mut best_specificity: Option<usize> = None;
+        let mut candidates: Vec<reqwest::Url> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut consider = |configured: &str| {
             let endpoints = parse_url_list(configured);
             let Some(primary) = endpoints
@@ -1309,22 +1319,25 @@ impl Config {
             let Some(suffix) = upstream_path_suffix(&primary, requested) else {
                 return;
             };
-            let candidates = endpoints
+            let specificity = primary.path().len();
+            if best_specificity.is_some_and(|current| specificity < current) {
+                return;
+            }
+            if best_specificity.is_none_or(|current| specificity > current) {
+                best_specificity = Some(specificity);
+                candidates.clear();
+                seen.clear();
+            }
+            for mut candidate in endpoints
                 .iter()
                 .filter_map(|endpoint| reqwest::Url::parse(endpoint).ok())
-                .map(|mut candidate| {
-                    let base_path = candidate.path().trim_end_matches('/');
-                    candidate.set_path(&format!("{base_path}{suffix}"));
-                    candidate.set_query(requested.query());
-                    candidate
-                })
-                .collect::<Vec<_>>();
-            let specificity = primary.path().len();
-            if best_match
-                .as_ref()
-                .is_none_or(|(current, _)| specificity > *current)
             {
-                best_match = Some((specificity, candidates));
+                let base_path = candidate.path().trim_end_matches('/');
+                candidate.set_path(&format!("{base_path}{suffix}"));
+                candidate.set_query(requested.query());
+                if seen.insert(candidate.as_str().to_string()) {
+                    candidates.push(candidate);
+                }
             }
         };
 
@@ -1332,10 +1345,11 @@ impl Config {
             consider(configured);
         }
 
-        best_match
-            .map(|(_, candidates)| candidates)
-            .filter(|candidates| !candidates.is_empty())
-            .unwrap_or_else(|| vec![requested.clone()])
+        if candidates.is_empty() {
+            vec![requested.clone()]
+        } else {
+            candidates
+        }
     }
 
     pub fn upstream_groups(&self) -> impl Iterator<Item = &str> {
@@ -3377,6 +3391,74 @@ insecure_skip_verify = true
             [
                 "https://rsproxy.cn/index/as/yn/async-channel",
                 "https://index.crates.io/as/yn/async-channel"
+            ]
+        );
+    }
+
+    /// Two groups may front the same bare mirror host; both endpoint lists
+    /// must stay in the failover walk so the artifact's own mirrors are not
+    /// crowded out by whichever group is declared first.
+    #[test]
+    fn merges_upstream_groups_tied_on_a_shared_primary_host() {
+        let mut config = Config::default();
+        config.upstreams.rustup =
+            "https://rsproxy.cn, https://static.rust-lang.org".to_string();
+        config.upstreams.crates_api =
+            "https://rsproxy.cn, https://mirrors.ustc.edu.cn/crates.io, https://crates.io"
+                .to_string();
+        let requested = crate::proxy::build_url(
+            &config.upstreams.crates_api,
+            "/api/v1/crates/serde/1.0.0/download",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            requested.as_str(),
+            "https://rsproxy.cn/api/v1/crates/serde/1.0.0/download"
+        );
+        let candidates = config.upstream_candidates_for(&requested);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "https://rsproxy.cn/api/v1/crates/serde/1.0.0/download",
+                "https://static.rust-lang.org/api/v1/crates/serde/1.0.0/download",
+                "https://mirrors.ustc.edu.cn/crates.io/api/v1/crates/serde/1.0.0/download",
+                "https://crates.io/api/v1/crates/serde/1.0.0/download"
+            ]
+        );
+    }
+
+    /// A group with a longer base path still claims its paths alone; the bare
+    /// host groups tied below it must not leak into the candidate list.
+    #[test]
+    fn specific_base_path_group_beats_groups_tied_on_a_bare_host() {
+        let mut config = Config::default();
+        config.upstreams.rustup = "https://rsproxy.cn".to_string();
+        config.upstreams.crates_api = "https://rsproxy.cn".to_string();
+        config.upstreams.crates_index =
+            "https://rsproxy.cn/index, https://index.crates.io".to_string();
+        let requested = crate::proxy::build_url(
+            &config.upstreams.crates_index,
+            "/gp/ui/gpui-pre-http-client",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            requested.as_str(),
+            "https://rsproxy.cn/index/gp/ui/gpui-pre-http-client"
+        );
+        let candidates = config.upstream_candidates_for(&requested);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "https://rsproxy.cn/index/gp/ui/gpui-pre-http-client",
+                "https://index.crates.io/gp/ui/gpui-pre-http-client"
             ]
         );
     }
