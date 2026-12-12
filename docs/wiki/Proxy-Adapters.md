@@ -24,6 +24,7 @@ it supports public HTTP downloads only, with native Xet disabled.
 | --- | --- |
 | Code and releases | GitHub, GitHub Raw, Git smart HTTP clone. |
 | AI models and datasets | Hugging Face public HTTP downloads; no server-side cache. |
+| 3D assets | Poly Haven and ambientCG public CC0 downloads, with optional read-only server cache. |
 | OCI | Docker Hub, GHCR, Quay, Kubernetes Registry, GCR, Microsoft MCR, Elastic Registry, GitLab, NVIDIA NVCR, Oracle, and Homebrew OCI. |
 | Language ecosystems | Composer, npm, Go, Maven, RubyGems, NuGet, CPAN, CRAN, Hackage, Julia, LuaRocks, Clojars, CocoaPods, Pub, Anaconda, PyPI, Cargo. |
 | Toolchains | Rustup, NVM, Homebrew, WinGet, TeX Live, ELPA, Nix, Guix, Flatpak. |
@@ -106,6 +107,42 @@ To roll back, run
 `unset HF_ENDPOINT HF_HUB_DISABLE_XET` (PowerShell:
 `Remove-Item Env:HF_ENDPOINT, Env:HF_HUB_DISABLE_XET -ErrorAction SilentlyContinue`),
 and disable the adapter in Advanced settings to stop serving it.
+
+## Poly Haven and ambientCG asset cache
+
+Enable `assets` in Advanced settings; an installation with a persisted
+`enabled_proxies` list must add it explicitly. This adapter is read-only,
+public-only, and serves two fixed sources:
+
+| Source | Mirror route | Upstream |
+| --- | --- | --- |
+| Poly Haven | `/assets/polyhaven/HDRIs/...`, `/assets/polyhaven/Textures/...`, `/assets/polyhaven/Models/...` | `upstreams.polyhaven` (default `https://dl.polyhaven.org/file/ph-assets`) |
+| ambientCG | `/assets/ambientcg/get?file=<name>.zip` | `upstreams.ambientcg` (default `https://ambientcg.com`) |
+
+Only GET and HEAD are accepted. Paths, extensions, and the single `file` query
+parameter are validated; client credentials and cookies are never forwarded.
+A downloader should keep the canonical Poly Haven/ambientCG URLs in its lock
+file and rewrite only the request URL, then verify the documented SHA-256.
+
+```sh
+MIRROR=https://mirror.example
+curl -fL "$MIRROR/assets/polyhaven/HDRIs/hdr/1k/example_1k.hdr" -o example.hdr
+curl -fL "$MIRROR/assets/ambientcg/get?file=Ground054_1K-JPG.zip" -o Ground054_1K-JPG.zip
+```
+
+The server disk cache is used when `cache.enabled` is true. `cache.asset_ttl_secs`
+defaults to 30 days and replaces the upstream 4-hour/16-hour max-age; a client
+hash mismatch after an upstream content change is a safe failure, so clear the
+asset cache after updating such a lock. Keep `cache.max_entry_mb` above the
+largest asset (about 64 MB; the default is 100 MB) and size
+`cache.max_total_mb` for the full asset set (about 0.7 GB for one typical
+Unreal project, with the default 100 GiB cap).
+
+ambientCG answers `get?file=...` with a 302 to
+`acg-download.struffelproductions.com`. That host is explicitly allowlisted,
+so the redirect is followed even when a global outbound proxy is enabled; other
+cross-host redirects remain rejected. The download still resolves and validates
+public addresses before connecting.
 
 ## Advanced: upstreams and boundaries
 

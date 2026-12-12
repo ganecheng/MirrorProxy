@@ -16,6 +16,7 @@
 | --- | --- |
 | 代码与发布 | GitHub、GitHub Raw、Git smart HTTP clone。 |
 | AI 模型和数据集 | Hugging Face 公开 HTTP 下载，服务端不缓存。 |
+| 3D 资产 | Poly Haven、ambientCG 公开 CC0 下载；可选的只读服务端缓存。 |
 | OCI | Docker Hub、GHCR、Quay、Kubernetes Registry、GCR、Microsoft MCR、Elastic Registry、GitLab、NVIDIA NVCR、Oracle、Homebrew OCI。 |
 | 语言生态 | Composer、npm、Go、Maven、RubyGems、NuGet、CPAN、CRAN、Hackage、Julia、LuaRocks、Clojars、CocoaPods、Pub、Anaconda、PyPI、Cargo。 |
 | 工具链 | Rustup、NVM、Homebrew、WinGet、TeX Live、ELPA、Nix、Guix、Flatpak。 |
@@ -83,6 +84,36 @@ Range/续传、分页，以及服务端没有缓存写入。SDK HTTP 钩子会�
 回退时执行 `unset HF_ENDPOINT HF_HUB_DISABLE_XET`
 （PowerShell：`Remove-Item Env:HF_ENDPOINT, Env:HF_HUB_DISABLE_XET -ErrorAction SilentlyContinue`），
 并在后台关闭适配器即可停止服务。
+
+## Poly Haven 与 ambientCG 资产缓存
+
+在后台“高级设置”启用 `assets`；已有实例若持久化了 `enabled_proxies` 列表，需要主动添加。
+该适配器只读、只服务公开资产，固定两个来源：
+
+| 来源 | 镜像路由 | 上游 |
+| --- | --- | --- |
+| Poly Haven | `/assets/polyhaven/HDRIs/...`、`/assets/polyhaven/Textures/...`、`/assets/polyhaven/Models/...` | `upstreams.polyhaven`（默认 `https://dl.polyhaven.org/file/ph-assets`） |
+| ambientCG | `/assets/ambientcg/get?file=<名称>.zip` | `upstreams.ambientcg`（默认 `https://ambientcg.com`） |
+
+只接受 GET/HEAD；路径、扩展名和唯一的 `file` 查询参数都会校验，客户端凭据和 Cookie 不会
+转发。下载脚本应继续在锁定文件中保存 Poly Haven/ambientCG 的规范 URL，只在请求时改写到
+镜像地址，并在下载后校验原有的 SHA-256。
+
+```sh
+MIRROR=https://mirror.example
+curl -fL "$MIRROR/assets/polyhaven/HDRIs/hdr/1k/example_1k.hdr" -o example.hdr
+curl -fL "$MIRROR/assets/ambientcg/get?file=Ground054_1K-JPG.zip" -o Ground054_1K-JPG.zip
+```
+
+`cache.enabled=true` 时使用服务端磁盘缓存。`cache.asset_ttl_secs` 默认 30 天，会覆盖上游
+4 小时/16 小时的 max-age；上游内容变化后若客户端哈希不匹配，属于安全失败，更新锁定文件后
+应清理一次资产缓存。`cache.max_entry_mb` 要大于最大单个资产（约 64 MB，默认 100 MB），
+`cache.max_total_mb` 要为完整资产集留足空间（一个典型 Unreal 项目约 0.7 GB，默认上限
+100 GiB）。
+
+ambientCG 的 `get?file=...` 会 302 到 `acg-download.struffelproductions.com`。该主机已
+显式加入白名单，因此即使启用全局出站代理也会跟随；其他跨主机跳转仍按安全策略拒绝。下载
+前仍会解析并校验目标是否为公网地址。
 
 ## 进阶：上游与安全边界
 

@@ -1,6 +1,7 @@
 mod cache;
 use cache::*;
 pub mod anaconda;
+pub mod assets;
 pub mod clojars;
 pub mod cocoapods;
 pub mod composer;
@@ -122,11 +123,42 @@ pub async fn forward_with_ttl(
     incoming_headers: &HeaderMap,
     ttl_override: Option<u64>,
 ) -> Result<Response, ProxyError> {
+    forward_with_ttl_and_redirects(
+        state,
+        method,
+        url,
+        incoming_headers,
+        ttl_override,
+        &[],
+    )
+    .await
+}
+
+/// Forwards a public asset whose upstream may redirect to an explicitly
+/// operator-vetted download host. Extra hosts must be HTTPS on port 443 and are
+/// still resolved and public-address-validated before a redirect is followed.
+pub async fn forward_with_ttl_and_redirects(
+    state: &AppState,
+    method: Method,
+    url: Url,
+    incoming_headers: &HeaderMap,
+    ttl_override: Option<u64>,
+    extra_redirect_hosts: &[&str],
+) -> Result<Response, ProxyError> {
     if !matches!(method, Method::GET | Method::HEAD) {
         return Err(ProxyError::MethodNotAllowed);
     }
 
-    forward_request(state, method, url, incoming_headers, None, ttl_override).await
+    forward_request(
+        state,
+        method,
+        url,
+        incoming_headers,
+        None,
+        ttl_override,
+        extra_redirect_hosts,
+    )
+    .await
 }
 
 pub async fn forward_with_body(
@@ -141,7 +173,16 @@ pub async fn forward_with_body(
     }
 
     let body = reqwest::Body::wrap_stream(body.into_data_stream());
-    forward_request(state, method, url, incoming_headers, Some(body), None).await
+    forward_request(
+        state,
+        method,
+        url,
+        incoming_headers,
+        Some(body),
+        None,
+        &[],
+    )
+    .await
 }
 
 async fn forward_request(
@@ -151,6 +192,7 @@ async fn forward_request(
     incoming_headers: &HeaderMap,
     mut body: Option<reqwest::Body>,
     ttl_override: Option<u64>,
+    extra_redirect_hosts: &[&str],
 ) -> Result<Response, ProxyError> {
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .map_err(|_| ProxyError::MethodNotAllowed)?;
@@ -234,7 +276,14 @@ async fn forward_request(
             request = request.body(body);
         }
         let started_at = Instant::now();
-        let upstream = match send_upstream_request(&client, &config, request).await {
+        let upstream = match send_upstream_request_with_redirects(
+            &client,
+            &config,
+            request,
+            extra_redirect_hosts,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) if index + 1 < candidates.len() => {
                 not_found_everywhere = false;
@@ -252,6 +301,7 @@ async fn forward_request(
                     cacheable,
                     not_found_everywhere,
                     ttl_override,
+                    extra_redirect_hosts,
                 )
                 .await;
             }
@@ -305,6 +355,7 @@ async fn forward_request(
                 cacheable,
                 not_found_everywhere,
                 ttl_override,
+                extra_redirect_hosts,
             )
             .await;
         }
@@ -436,6 +487,7 @@ async fn race_upstreams(
     method: &Method,
     candidates: &[Url],
     incoming_headers: &HeaderMap,
+    extra_redirect_hosts: &[&str],
 ) -> RaceOutcome {
     let client = state.client();
     let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
@@ -449,7 +501,9 @@ async fn race_upstreams(
         pending.push(async move {
             let started_at = Instant::now();
             let request = upstream_request(&client, method, candidate.clone(), &headers, config);
-            let result = send_upstream_request(&client, config, request).await;
+            let result =
+                send_upstream_request_with_redirects(&client, config, request, extra_redirect_hosts)
+                    .await;
             (candidate, result, started_at.elapsed())
         });
     }
@@ -639,8 +693,17 @@ async fn forward_remaining_upstreams(
     cacheable: bool,
     not_found_everywhere: bool,
     ttl_override: Option<u64>,
+    extra_redirect_hosts: &[&str],
 ) -> Result<Response, ProxyError> {
-    let outcome = race_upstreams(state, config, method, remaining, incoming_headers).await;
+    let outcome = race_upstreams(
+        state,
+        config,
+        method,
+        remaining,
+        incoming_headers,
+        extra_redirect_hosts,
+    )
+    .await;
     if let Some((winner, response)) = outcome.winner {
         return finish_upstream_response(
             config,
@@ -867,6 +930,20 @@ fn host_in_domain(host: &str, base: &str) -> bool {
     !host.is_empty() && (host == base || host.ends_with(&format!(".{base}")))
 }
 
+/// Whether a redirect target is an explicitly configured HTTPS download host.
+/// The host itself must be a domain; IP literals stay subject to the normal
+/// public-address and same-origin rules.
+fn redirect_target_is_explicitly_allowed(target: &Url, allowed_hosts: &[&str]) -> bool {
+    target.scheme() == "https"
+        && target.port_or_known_default() == Some(443)
+        && target.host_str().is_some_and(|host| {
+            host.parse::<IpAddr>().is_err()
+                && allowed_hosts
+                    .iter()
+                    .any(|allowed| host_in_domain(host, allowed))
+        })
+}
+
 /// Follow data-plane redirects only after validating and pinning each new target.
 /// The initially configured upstream remains operator-controlled, including
 /// explicitly configured private addresses.
@@ -874,6 +951,18 @@ pub(crate) async fn send_upstream_request(
     initial_client: &reqwest::Client,
     config: &crate::config::Config,
     request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, ProxyError> {
+    send_upstream_request_with_redirects(initial_client, config, request, &[]).await
+}
+
+/// Same as [`send_upstream_request`], but permits cross-origin redirects to the
+/// supplied static HTTPS hosts. Callers must only pass operator-vetted download
+/// CDNs; redirect targets are still resolved and public-address-validated.
+pub(crate) async fn send_upstream_request_with_redirects(
+    initial_client: &reqwest::Client,
+    config: &crate::config::Config,
+    request: reqwest::RequestBuilder,
+    extra_redirect_hosts: &[&str],
 ) -> Result<reqwest::Response, ProxyError> {
     let mut client = initial_client.clone();
     let mut request = request.build()?;
@@ -943,10 +1032,14 @@ pub(crate) async fn send_upstream_request(
         };
         // A remote HTTP/SOCKS proxy resolves the target itself, so
         // resolve_to_addrs cannot pin the connection. Stay fail-closed unless
-        // the redirect stays inside the configured upstream's own domain: the
-        // operator already trusts that origin and its subdomains, while the
-        // public-address validation above still rejects private targets.
-        if config.outbound_proxy.enabled && !explicit_ip_origin {
+        // the redirect stays inside the configured upstream's own domain or is
+        // an explicitly allowlisted download host: the operator already trusts
+        // those origins, while the public-address validation above still
+        // rejects private targets.
+        if config.outbound_proxy.enabled
+            && !explicit_ip_origin
+            && !redirect_target_is_explicitly_allowed(&target, extra_redirect_hosts)
+        {
             let within = match (original.host_str(), target.host_str()) {
                 (Some(base), Some(host)) => host_in_domain(host, base),
                 _ => false,
@@ -1264,6 +1357,36 @@ mod tests {
             assert!(matches!(result, Err(ProxyError::UnsafeRedirect)), "{path}");
         }
         server.abort();
+    }
+
+    #[test]
+    fn explicit_redirect_hosts_require_https_443_and_a_trusted_domain() {
+        let allowed = ["acg-download.struffelproductions.com"];
+        for url in [
+            "https://acg-download.struffelproductions.com/file/asset.zip",
+            "https://edge.acg-download.struffelproductions.com/file/asset.zip",
+        ] {
+            assert!(
+                redirect_target_is_explicitly_allowed(&Url::parse(url).unwrap(), &allowed),
+                "{url}"
+            );
+        }
+        for url in [
+            "http://acg-download.struffelproductions.com/file/asset.zip",
+            "https://acg-download.struffelproductions.com:8443/file/asset.zip",
+            "https://acg-download.struffelproductions.com.evil.example/file/asset.zip",
+            "https://evil.example/?next=acg-download.struffelproductions.com",
+            "https://127.0.0.1/file/asset.zip",
+        ] {
+            assert!(
+                !redirect_target_is_explicitly_allowed(&Url::parse(url).unwrap(), &allowed),
+                "{url}"
+            );
+        }
+        assert!(!redirect_target_is_explicitly_allowed(
+            &Url::parse("https://acg-download.struffelproductions.com/file/asset.zip").unwrap(),
+            &[]
+        ));
     }
 
     #[tokio::test]

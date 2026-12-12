@@ -70,6 +70,7 @@ administrator-defined static operating-system repositories:
 | JavaScript / Node.js | npm, NVM, Bun through the npm protocol |
 | Python | PyPI / pip, Poetry, uv, PDM, Anaconda |
 | AI models / datasets | Hugging Face public HTTP downloads (no server cache; set `HF_HUB_DISABLE_XET=1`). |
+| 3D assets | Poly Haven and ambientCG public CC0 downloads (read-only server cache; enable `assets`). |
 | Rust / Go | crates.io / Cargo, Rustup, Go Modules |
 | JVM / .NET | Maven Central, Clojars, NuGet |
 | Other language ecosystems | Composer, RubyGems, CPAN, CRAN, Hackage, Julia, LuaRocks, CocoaPods, Pub, OPAM |

@@ -53,6 +53,7 @@ MirrorProxy 提供约 30 类内置代理适配器，并允许在后台添加自�
 | JavaScript / Node.js | npm、NVM、Bun（复用 npm 协议）                                                                                                                                                                                                             |
 | Python               | PyPI / pip、Poetry、uv、PDM、Anaconda                                                                                                                                                                                                      |
 | AI 模型 / 数据集 | Hugging Face 公开 HTTP 下载（服务端不缓存；设置 `HF_HUB_DISABLE_XET=1`）。 |
+| 3D 资产 | Poly Haven、ambientCG 公开 CC0 下载（只读服务端缓存；启用 `assets`）。 |
 | Rust / Go            | crates.io / Cargo、Rustup、Go Modules                                                                                                                                                                                                      |
 | JVM / .NET           | Maven Central、Clojars、NuGet                                                                                                                                                                                                              |
 | 其他语言生态         | Composer、RubyGems、CPAN、CRAN、Hackage、Julia、LuaRocks、CocoaPods、Pub、OPAM                                                                                                                                                             |

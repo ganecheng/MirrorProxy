@@ -156,6 +156,10 @@ pub struct Upstreams {
     pub winget: String,
     #[serde(default = "default_huggingface_repository")]
     pub huggingface: String,
+    #[serde(default = "default_polyhaven_upstream")]
+    pub polyhaven: String,
+    #[serde(default = "default_ambientcg_upstream")]
+    pub ambientcg: String,
     #[serde(default = "default_elpa_repository")]
     pub elpa: String,
     #[serde(default = "default_nix_repository")]
@@ -325,6 +329,12 @@ pub struct CacheConfig {
     /// between upstream bumps. `0` follows the upstream max-age.
     #[serde(default = "default_cache_index_ttl_secs")]
     pub index_ttl_secs: u64,
+    /// Freshness for public 3D assets served by the `assets` adapter. These
+    /// files are content-locked by the client's SHA-256 manifest, so a long
+    /// lifetime avoids re-downloading unchanged 64 MB assets after a CDN edge
+    /// expires. `0` follows the upstream max-age.
+    #[serde(default = "default_cache_asset_ttl_secs")]
+    pub asset_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +787,11 @@ impl Config {
                 self.cache.index_ttl_secs = index_ttl_secs;
             }
         }
+        if let Ok(value) = std::env::var("MIRRORPROXY_CACHE_ASSET_TTL_SECS") {
+            if let Ok(asset_ttl_secs) = value.parse() {
+                self.cache.asset_ttl_secs = asset_ttl_secs;
+            }
+        }
         if let Ok(value) = std::env::var("MIRRORPROXY_GEOIP_ENABLED") {
             self.geoip.enabled = parse_env_bool("MIRRORPROXY_GEOIP_ENABLED", &value)?;
         }
@@ -1148,6 +1163,11 @@ impl Config {
             if self.upstream_url(name).is_none() {
                 anyhow::bail!("upstream_auth contains unknown upstream: {name}");
             }
+            if matches!(name.as_str(), "polyhaven" | "ambientcg") {
+                anyhow::bail!(
+                    "upstream_auth.{name} is not supported; the assets adapter supports public downloads only"
+                );
+            }
             let basic = auth.username.is_some() || auth.password.is_some();
             let bearer = auth.bearer_token.is_some();
             if basic == bearer
@@ -1173,7 +1193,7 @@ impl Config {
                 | "rubygems" | "rustup" | "nuget" | "cpan" | "cran" | "hackage" | "julia"
                 | "luarocks" | "clojars" | "cocoapods" | "pub" | "anaconda" | "texlive"
                 | "elpa" | "nix" | "guix" | "flatpak" | "homebrew" | "winget" | "os" | "crates"
-                | "pypi" | "huggingface" => {}
+                | "pypi" | "huggingface" | "assets" => {}
                 other => anyhow::bail!("unsupported proxy in enabled_proxies: {other}"),
             }
         }
@@ -1231,16 +1251,11 @@ impl Config {
         validate_http_url("upstreams.texlive", &self.upstreams.texlive)?;
         validate_http_url("upstreams.winget", &self.upstreams.winget)?;
         validate_http_url("upstreams.huggingface", &self.upstreams.huggingface)?;
-        for endpoint in parse_url_list(&self.upstreams.huggingface) {
-            let url = Url::parse(&endpoint)?;
-            if !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                anyhow::bail!("upstreams.huggingface must not contain credentials, a query, or a fragment; this adapter supports public downloads only");
-            }
-        }
+        validate_public_upstream("upstreams.huggingface", &self.upstreams.huggingface)?;
+        validate_http_url("upstreams.polyhaven", &self.upstreams.polyhaven)?;
+        validate_public_upstream("upstreams.polyhaven", &self.upstreams.polyhaven)?;
+        validate_http_url("upstreams.ambientcg", &self.upstreams.ambientcg)?;
+        validate_public_upstream("upstreams.ambientcg", &self.upstreams.ambientcg)?;
         validate_http_url("upstreams.elpa", &self.upstreams.elpa)?;
         validate_http_url("upstreams.nix", &self.upstreams.nix)?;
         validate_http_url("upstreams.guix", &self.upstreams.guix)?;
@@ -1388,6 +1403,8 @@ impl Config {
             &upstreams.texlive,
             &upstreams.winget,
             &upstreams.huggingface,
+            &upstreams.polyhaven,
+            &upstreams.ambientcg,
             &upstreams.elpa,
             &upstreams.nix,
             &upstreams.guix,
@@ -1449,6 +1466,8 @@ impl Config {
             "texlive" => &upstreams.texlive,
             "winget" => &upstreams.winget,
             "huggingface" => &upstreams.huggingface,
+            "polyhaven" => &upstreams.polyhaven,
+            "ambientcg" => &upstreams.ambientcg,
             "elpa" => &upstreams.elpa,
             "nix" => &upstreams.nix,
             "guix" => &upstreams.guix,
@@ -1624,6 +1643,8 @@ impl Default for Upstreams {
             texlive: default_texlive_repository(),
             winget: default_winget_repository(),
             huggingface: default_huggingface_repository(),
+            polyhaven: default_polyhaven_upstream(),
+            ambientcg: default_ambientcg_upstream(),
             elpa: default_elpa_repository(),
             nix: default_nix_repository(),
             guix: default_guix_repository(),
@@ -1826,6 +1847,7 @@ impl Default for CacheConfig {
             head_ttl_secs: default_cache_head_ttl_secs(),
             document_ttl_secs: default_cache_document_ttl_secs(),
             index_ttl_secs: default_cache_index_ttl_secs(),
+            asset_ttl_secs: default_cache_asset_ttl_secs(),
         }
     }
 }
@@ -2382,10 +2404,10 @@ fn default_cache_directory() -> String {
     "mirrorproxy-cache".to_string()
 }
 fn default_cache_max_entry_mb() -> u64 {
-    8
+    100
 }
 fn default_cache_max_total_mb() -> u64 {
-    256
+    102400
 }
 fn default_geoip_enabled() -> bool {
     true
@@ -2585,6 +2607,14 @@ fn default_huggingface_repository() -> String {
     "https://huggingface.co".to_string()
 }
 
+fn default_polyhaven_upstream() -> String {
+    "https://dl.polyhaven.org/file/ph-assets".to_string()
+}
+
+fn default_ambientcg_upstream() -> String {
+    "https://ambientcg.com".to_string()
+}
+
 fn default_elpa_repository() -> String {
     "https://elpa.gnu.org/packages".to_string()
 }
@@ -2754,11 +2784,11 @@ fn default_rate_limit_requests_per_minute() -> u32 {
 }
 
 fn default_cache_default_ttl_secs() -> u64 {
-    24 * 60 * 60
+    30 * 24 * 60 * 60
 }
 
 fn default_cache_max_ttl_secs() -> u64 {
-    24 * 60 * 60
+    30 * 24 * 60 * 60
 }
 
 fn default_cache_negative_ttl_secs() -> u64 {
@@ -2775,6 +2805,10 @@ fn default_cache_document_ttl_secs() -> u64 {
 
 fn default_cache_index_ttl_secs() -> u64 {
     24 * 60 * 60
+}
+
+fn default_cache_asset_ttl_secs() -> u64 {
+    30 * 24 * 60 * 60
 }
 
 fn default_alert_quota_percent() -> u8 {
@@ -2917,6 +2951,24 @@ fn parse_url_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+/// Public download adapters must never receive credentials or per-request
+/// query/fragment parameters through their configured upstream base.
+fn validate_public_upstream(field: &str, value: &str) -> anyhow::Result<()> {
+    for endpoint in parse_url_list(value) {
+        let url = Url::parse(&endpoint)?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            anyhow::bail!(
+                "{field} must not contain credentials, a query, or a fragment; this adapter supports public downloads only"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_env_bool(name: &str, value: &str) -> anyhow::Result<bool> {
@@ -3257,6 +3309,41 @@ insecure_skip_verify = true
     }
 
     #[test]
+    fn asset_upstreams_are_public_only_and_opt_in() {
+        let mut config = Config::default();
+        assert!(!config.is_enabled("assets"));
+        config.enabled_proxies.push("assets".to_string());
+        config.validate().unwrap();
+        assert_eq!(
+            config.upstreams.polyhaven,
+            "https://dl.polyhaven.org/file/ph-assets"
+        );
+        assert_eq!(config.upstreams.ambientcg, "https://ambientcg.com");
+        for upstream in [
+            "https://user:secret@dl.polyhaven.org/file/ph-assets",
+            "https://dl.polyhaven.org/file/ph-assets?token=secret",
+            "https://dl.polyhaven.org/file/ph-assets#fragment",
+        ] {
+            config.upstreams.polyhaven = upstream.to_string();
+            assert!(config.validate().is_err(), "{upstream}");
+        }
+        config.upstreams.polyhaven = "https://dl.polyhaven.org/file/ph-assets".to_string();
+        config.upstreams.ambientcg = "https://ambientcg.com?token=secret".to_string();
+        assert!(config.validate().is_err());
+        config.upstreams.ambientcg = "https://ambientcg.com".to_string();
+        config.validate().unwrap();
+        config.upstream_auth.insert(
+            "polyhaven".to_string(),
+            UpstreamAuth {
+                username: None,
+                password: None,
+                bearer_token: Some("secret".to_string()),
+            },
+        );
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn rejects_unknown_enabled_proxy() {
         let config = Config {
             enabled_proxies: vec!["github".to_string(), "unknown".to_string()],
@@ -3500,15 +3587,19 @@ insecure_skip_verify = true
     }
 
     #[test]
-    fn keeps_cached_artifacts_for_a_day_by_default() {
+    fn keeps_cached_artifacts_for_thirty_days_by_default() {
         let cache = CacheConfig::default();
         let day = 24 * 60 * 60;
-        assert_eq!(cache.default_ttl_secs, day);
-        assert_eq!(cache.max_ttl_secs, day);
+        let month = 30 * day;
+        assert_eq!(cache.max_entry_mb, 100);
+        assert_eq!(cache.max_total_mb, 102400);
+        assert_eq!(cache.default_ttl_secs, month);
+        assert_eq!(cache.max_ttl_secs, month);
         assert_eq!(cache.negative_ttl_secs, day);
         assert_eq!(cache.head_ttl_secs, day);
         assert_eq!(cache.document_ttl_secs, day);
         assert_eq!(cache.index_ttl_secs, day);
+        assert_eq!(cache.asset_ttl_secs, month);
     }
 
     #[test]

@@ -55,9 +55,9 @@ use opentelemetry_http::HeaderExtractor;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use proxy::{
-    anaconda, clojars, cocoapods, composer, cpan, cran, cratesio, elpa, flatpak, github, go, guix,
-    hackage, homebrew, huggingface, julia, luarocks, maven, nix, npm, nuget, nvm, oci, opam, os,
-    pub_repository, pypi, rubygems, rustup, texlive, winget, ProxyError,
+    anaconda, assets, clojars, cocoapods, composer, cpan, cran, cratesio, elpa, flatpak, github, go,
+    guix, hackage, homebrew, huggingface, julia, luarocks, maven, nix, npm, nuget, nvm, oci, opam,
+    os, pub_repository, pypi, rubygems, rustup, texlive, winget, ProxyError,
 };
 use reqwest::{Certificate, Client, ClientBuilder, NoProxy, Proxy, Url};
 use serde::{Deserialize, Serialize};
@@ -1416,6 +1416,11 @@ fn config_set_spec(key: &str) -> Option<ConfigSetSpec> {
             "cache.index_ttl_secs",
             ConfigValueKind::U64,
         ),
+        "cache.asset_ttl_secs" => (
+            "cache.asset_ttl_secs",
+            "cache.asset_ttl_secs",
+            ConfigValueKind::U64,
+        ),
         "download.enabled" => (
             "download.enabled",
             "download.enabled",
@@ -1664,6 +1669,7 @@ fn config_value(config: &Config, key: &str) -> Option<String> {
         "cache.head_ttl_secs" => Some(config.cache.head_ttl_secs.to_string()),
         "cache.document_ttl_secs" => Some(config.cache.document_ttl_secs.to_string()),
         "cache.index_ttl_secs" => Some(config.cache.index_ttl_secs.to_string()),
+        "cache.asset_ttl_secs" => Some(config.cache.asset_ttl_secs.to_string()),
         "download.enabled" => Some(config.download.enabled.to_string()),
         "download.max_file_bytes" => Some(config.download.max_file_bytes.to_string()),
         "download.daily_user_bytes" => Some(config.download.daily_user_bytes.to_string()),
@@ -1722,6 +1728,8 @@ fn config_value(config: &Config, key: &str) -> Option<String> {
         "upstreams.texlive" => Some(config.upstreams.texlive.clone()),
         "upstreams.winget" => Some(config.upstreams.winget.clone()),
         "upstreams.huggingface" => Some(config.upstreams.huggingface.clone()),
+        "upstreams.polyhaven" => Some(config.upstreams.polyhaven.clone()),
+        "upstreams.ambientcg" => Some(config.upstreams.ambientcg.clone()),
         "upstreams.elpa" => Some(config.upstreams.elpa.clone()),
         "upstreams.nix" => Some(config.upstreams.nix.clone()),
         "upstreams.guix" => Some(config.upstreams.guix.clone()),
@@ -1783,6 +1791,7 @@ fn config_entries(config: &Config) -> Vec<(String, String)> {
         "cache.head_ttl_secs",
         "cache.document_ttl_secs",
         "cache.index_ttl_secs",
+        "cache.asset_ttl_secs",
         "download.enabled",
         "download.max_file_bytes",
         "download.daily_user_bytes",
@@ -1836,6 +1845,8 @@ fn config_entries(config: &Config) -> Vec<(String, String)> {
         "upstreams.texlive",
         "upstreams.winget",
         "upstreams.huggingface",
+        "upstreams.polyhaven",
+        "upstreams.ambientcg",
         "upstreams.elpa",
         "upstreams.nix",
         "upstreams.guix",
@@ -2339,6 +2350,24 @@ async fn build_application(config: Config) -> anyhow::Result<BuiltApplication> {
         .route(
             "/huggingface/{*path}",
             get(huggingface::proxy).head(huggingface::proxy),
+        )
+        .route("/assets", get(assets::root).head(assets::root))
+        .route("/assets/", get(assets::root).head(assets::root))
+        .route(
+            "/assets/polyhaven",
+            get(assets::root).head(assets::root),
+        )
+        .route(
+            "/assets/polyhaven/{*path}",
+            get(assets::polyhaven).head(assets::polyhaven),
+        )
+        .route(
+            "/assets/ambientcg",
+            get(assets::root).head(assets::root),
+        )
+        .route(
+            "/assets/ambientcg/get",
+            get(assets::ambientcg).head(assets::ambientcg),
         )
         .route("/elpa", get(elpa::root).head(elpa::root))
         .route("/elpa/", get(elpa::root).head(elpa::root))
@@ -3383,6 +3412,8 @@ fn proxy_target_for_path(path: &str) -> Option<&'static str> {
         Some("winget")
     } else if path == "/huggingface" || path.starts_with("/huggingface/") {
         Some("huggingface")
+    } else if path == "/assets" || path.starts_with("/assets/") {
+        Some("assets")
     } else if path == "/elpa" || path.starts_with("/elpa/") {
         Some("elpa")
     } else if path == "/nix" || path.starts_with("/nix/") {
@@ -3458,6 +3489,8 @@ fn is_proxy_path(path: &str) -> bool {
         || path.starts_with("/winget/")
         || path == "/huggingface"
         || path.starts_with("/huggingface/")
+        || path == "/assets"
+        || path.starts_with("/assets/")
         || path == "/elpa"
         || path.starts_with("/elpa/")
         || path == "/nix"

@@ -5,6 +5,7 @@ database_path = "mirrorproxy.sqlite3"
 # recovery of encrypted runtime, SMTP, OAuth, email, and ACME secret fields.
 public_base_url = "http://127.0.0.1:3000"
 forward_client_authorization = false
+# Add "assets" to enable the read-only Poly Haven/ambientCG download cache.
 enabled_proxies = ["github", "composer", "oci", "npm", "nvm", "opam", "go", "maven", "rubygems", "rustup", "nuget", "cpan", "cran", "hackage", "julia", "luarocks", "clojars", "cocoapods", "pub", "anaconda", "texlive", "winget", "huggingface", "elpa", "nix", "guix", "flatpak", "homebrew", "os", "crates", "pypi"]
 
 [site]
@@ -79,6 +80,13 @@ winget = "https://cdn.winget.microsoft.com"
 # Uses timeout.request_secs as connect/read idle timeout, without a total deadline.
 # HF CDN redirects need direct egress (outbound-proxy redirects remain fail-closed).
 huggingface = "https://huggingface.co"
+# Read-only public 3D asset cache. The `assets` adapter serves only these fixed
+# hosts and path shapes; it never forwards client credentials. Poly Haven files
+# are content-locked by the caller's hash manifest, so cache.asset_ttl_secs may
+# be long. ambientCG's 302 redirect to acg-download.struffelproductions.com is
+# explicitly allowlisted even when outbound_proxy is enabled.
+polyhaven = "https://dl.polyhaven.org/file/ph-assets"
+ambientcg = "https://ambientcg.com"
 elpa = "https://elpa.gnu.org/packages"
 nix = "https://cache.nixos.org"
 guix = "https://ci.guix.gnu.org"
@@ -158,16 +166,17 @@ requests_per_minute = 600
 [cache]
 enabled = false
 directory = "mirrorproxy-cache"
-max_entry_mb = 8
-max_total_mb = 256
-# Used only when the upstream omits an explicit public max-age. A day keeps
-# versioned artifacts, and the mutable indexes that describe them, on disk for
-# the whole build cycle; a version published upstream can take that long to
-# appear here. Lower it when the mirror must surface new versions sooner.
-default_ttl_secs = 86400
+max_entry_mb = 100
+max_total_mb = 102400
+# Used only when the upstream omits an explicit public max-age. Thirty days
+# keeps versioned artifacts, and the mutable indexes that describe them, on
+# disk for the whole build cycle; a version published upstream can take that
+# long to appear here. Lower it when the mirror must surface new versions
+# sooner.
+default_ttl_secs = 2592000
 # Never trust an upstream cache lifetime longer than this local ceiling. It also
 # caps negative_ttl_secs, head_ttl_secs, document_ttl_secs, and index_ttl_secs.
-max_ttl_secs = 86400
+max_ttl_secs = 2592000
 # A cached answer is resolved across the whole upstream group first, so an
 # artifact served by a later endpoint is never re-probed through the earlier
 # ones. A "not found" answer is remembered only when every configured endpoint
@@ -188,6 +197,10 @@ document_ttl_secs = 86400
 # minutes. A mirror can serve metadata a day stale; a newly published crate
 # version may take that long to appear. 0 follows the upstream max-age.
 index_ttl_secs = 86400
+# Public 3D assets served by the `assets` adapter. The caller's SHA-256 manifest
+# is the integrity check; a long lifetime avoids re-downloading unchanged large
+# files when a CDN edge expires. 0 follows the upstream max-age.
+asset_ttl_secs = 2592000
 
 # Offline ip2region XDB v3 databases. Missing or invalid files degrade regional
 # traffic to "Unknown" without stopping proxy or IP access-list enforcement.

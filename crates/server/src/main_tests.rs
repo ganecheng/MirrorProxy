@@ -1404,7 +1404,7 @@ fn config_value_reads_effective_config_keys() {
         config_value(&config, "quota.bidirectional_accounting").unwrap(),
         "false"
     );
-    assert_eq!(config_value(&config, "cache.max_entry_mb").unwrap(), "8");
+    assert_eq!(config_value(&config, "cache.max_entry_mb").unwrap(), "100");
     assert_eq!(
         config_value(&config, "outbound_proxy.enabled").unwrap(),
         "false"
@@ -1503,7 +1503,7 @@ fn config_entries_include_public_and_quota_settings() {
         .any(|(key, value)| key == "cache.index_ttl_secs" && value == "86400"));
     assert!(entries
         .iter()
-        .any(|(key, value)| key == "cache.default_ttl_secs" && value == "86400"));
+        .any(|(key, value)| key == "cache.default_ttl_secs" && value == "2592000"));
     assert!(entries
         .iter()
         .any(|(key, value)| key == "outbound_proxy.enabled" && value == "false"));
@@ -4212,6 +4212,142 @@ async fn os_and_oci_routes_do_not_fetch_redirected_internal_content() {
     assert_eq!(internal_hits.load(Ordering::SeqCst), 0);
     upstream_server.abort();
     internal_server.abort();
+}
+
+#[tokio::test]
+async fn asset_routes_cache_public_downloads_and_keep_their_hosts_fixed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let polyhaven_hits = Arc::new(AtomicUsize::new(0));
+    let seen_polyhaven = polyhaven_hits.clone();
+    let ambientcg_hits = Arc::new(AtomicUsize::new(0));
+    let seen_ambientcg = ambientcg_hits.clone();
+    let upstream = Router::new()
+        .route(
+            "/file/ph-assets/HDRIs/hdr/1k/test.hdr",
+            get(move |request: Request<Body>| {
+                let seen = seen_polyhaven.clone();
+                async move {
+                    assert!(!request.headers().contains_key(header::AUTHORIZATION));
+                    assert!(!request.headers().contains_key(header::COOKIE));
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CACHE_CONTROL, "public, max-age=60")
+                        .body(Body::from("hdr-bytes"))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/get",
+            get(move || {
+                let seen = seen_ambientcg.clone();
+                async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            header::LOCATION,
+                            "/download/Ground054_1K-JPG.zip",
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/download/Ground054_1K-JPG.zip",
+            get(|| async {
+                Response::builder()
+                    .header(header::CONTENT_TYPE, "application/zip")
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .body(Body::from("zip-bytes"))
+                    .unwrap()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let cache_dir =
+        std::env::temp_dir().join(format!("mirrorproxy-assets-{}", uuid::Uuid::new_v4()));
+    let mut config = Config::default();
+    config.geoip.enabled = false;
+    config.forward_client_authorization = true;
+    config.enabled_proxies.push("assets".to_string());
+    config.upstreams.polyhaven = format!("http://{address}/file/ph-assets");
+    config.upstreams.ambientcg = format!("http://{address}");
+    config.cache.enabled = true;
+    config.cache.directory = cache_dir.to_string_lossy().into_owned();
+    config.cache.max_entry_mb = 1;
+    config.cache.max_total_mb = 4;
+    config.cache.asset_ttl_secs = 3600;
+    config.validate().unwrap();
+    let app = build_router(config).await.unwrap();
+
+    for (path, expected) in [
+        (
+            "/assets/polyhaven/HDRIs/hdr/1k/test.hdr",
+            "hdr-bytes",
+        ),
+        (
+            "/assets/ambientcg/get?file=Ground054_1K-JPG.zip",
+            "zip-bytes",
+        ),
+    ] {
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer client-secret")
+                    .header(header::COOKIE, "session=client-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK, "{path}");
+        assert!(!first.headers().contains_key("x-mirrorproxy-cache"));
+        assert_eq!(to_bytes(first.into_body(), 1024).await.unwrap(), expected);
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer client-secret")
+                    .header(header::COOKIE, "session=client-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK, "{path}");
+        assert_eq!(second.headers()["x-mirrorproxy-cache"], "HIT", "{path}");
+        assert_eq!(to_bytes(second.into_body(), 1024).await.unwrap(), expected);
+    }
+    assert_eq!(polyhaven_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ambientcg_hits.load(Ordering::SeqCst), 1);
+
+    for path in [
+        "/assets/polyhaven/HDRIs/%2e%2e/secret.hdr",
+        "/assets/polyhaven/Other/secret.hdr",
+        "/assets/ambientcg/get?file=Ground054_1K-JPG.zip&token=secret",
+        "/assets/ambientcg/get?file=../secret.zip",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    assert_eq!(polyhaven_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ambientcg_hits.load(Ordering::SeqCst), 1);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache_dir);
 }
 
 #[tokio::test]
